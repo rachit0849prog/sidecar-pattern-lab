@@ -1,0 +1,5 @@
+# Keep the build context minimal and reproducible.
+*_test.go
+.git
+.gitignore
+README.md

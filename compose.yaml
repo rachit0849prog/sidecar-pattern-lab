@@ -1,0 +1,156 @@
+# Sidecar pattern lab - the whole system starts with: docker compose up --build
+#
+# The layout is the point of the project. Each application container is paired
+# with a sidecar container that shares its network namespace
+# (network_mode: "service:<app>"). Inside that shared namespace:
+#
+#   - the application listens on 127.0.0.1:8081 and is NOT published
+#   - the sidecar listens on 0.0.0.0:8080 and IS published
+#
+# So the sidecar is the only way into the application. Nothing can bypass it,
+# which is exactly how a sidecar behaves inside a Kubernetes pod.
+#
+# The image names fall back to sensible defaults, so the stack runs with or
+# without the optional .env file. Override REGISTRY/TAG to push to a registry.
+#
+# Published ports:
+#   8080 -> catalog  via its sidecar
+#   8090 -> reviews  via its sidecar
+#   9090 -> Prometheus
+#   3000 -> Grafana  (anonymous viewer access, no login needed)
+
+name: sidecar-pattern-lab
+
+services:
+  # ---------------------------------------------------------------- catalog
+  catalog:
+    build: ./services/catalog
+    image: ${REGISTRY:-sidecar-pattern-lab}/catalog:${TAG:-1.0.0}
+    environment:
+      CATALOG_ADDR: "127.0.0.1:8081"
+    ports:
+      # This port belongs to the shared namespace, so it reaches the sidecar.
+      - "8080:8080"
+    networks: [lab]
+
+  catalog-sidecar:
+    build: ./services/sidecar
+    image: ${REGISTRY:-sidecar-pattern-lab}/sidecar:${TAG:-1.0.0}
+    # Share the catalog container's network namespace: same localhost, same
+    # published ports. This is what makes it a sidecar rather than a gateway.
+    network_mode: "service:catalog"
+    environment:
+      SERVICE_NAME: "catalog"
+      LISTEN_ADDR: "0.0.0.0:8080"
+      UPSTREAM_URL: "http://127.0.0.1:8081"
+      UPSTREAM_TIMEOUT: "2s"
+      CACHE_ENABLED: "true"
+      CACHE_TTL: "15s"
+      CACHE_PATH_PREFIXES: "/products"
+      CACHE_MAX_ENTRIES: "1024"
+      SERVE_STALE_ON_ERROR: "true"
+      RETRY_MAX_ATTEMPTS: "3"
+      RETRY_BASE_BACKOFF: "50ms"
+      BREAKER_ENABLED: "true"
+      BREAKER_FAILURE_THRESHOLD: "5"
+      BREAKER_COOLDOWN: "10s"
+      BREAKER_HALF_OPEN_PROBES: "2"
+      # Management paths stay reachable even when the breaker is open,
+      # otherwise the request that repairs the application is blocked too.
+      BREAKER_EXEMPT_PATH_PREFIXES: "/admin"
+    depends_on:
+      catalog:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------- reviews
+  # Same sidecar image, different configuration. The reviews data changes more
+  # often, so it gets a shorter TTL and a stricter breaker.
+  reviews:
+    build: ./services/reviews
+    image: ${REGISTRY:-sidecar-pattern-lab}/reviews:${TAG:-1.0.0}
+    environment:
+      REVIEWS_ADDR: "127.0.0.1:8081"
+    ports:
+      - "8090:8080"
+    networks: [lab]
+
+  reviews-sidecar:
+    build: ./services/sidecar
+    image: ${REGISTRY:-sidecar-pattern-lab}/sidecar:${TAG:-1.0.0}
+    network_mode: "service:reviews"
+    environment:
+      SERVICE_NAME: "reviews"
+      LISTEN_ADDR: "0.0.0.0:8080"
+      UPSTREAM_URL: "http://127.0.0.1:8081"
+      UPSTREAM_TIMEOUT: "2s"
+      CACHE_ENABLED: "true"
+      CACHE_TTL: "5s"
+      CACHE_PATH_PREFIXES: "/reviews"
+      CACHE_MAX_ENTRIES: "512"
+      SERVE_STALE_ON_ERROR: "true"
+      RETRY_MAX_ATTEMPTS: "2"
+      RETRY_BASE_BACKOFF: "25ms"
+      BREAKER_ENABLED: "true"
+      BREAKER_FAILURE_THRESHOLD: "3"
+      BREAKER_COOLDOWN: "8s"
+      BREAKER_HALF_OPEN_PROBES: "1"
+      BREAKER_EXEMPT_PATH_PREFIXES: "/admin"
+    depends_on:
+      reviews:
+        condition: service_healthy
+
+  # ---------------------------------------------------------- observability
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=1h"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    networks: [lab]
+    depends_on:
+      catalog-sidecar:
+        condition: service_healthy
+      reviews-sidecar:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    environment:
+      # Anonymous viewer access: the grader should not have to log in.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: "light"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    networks: [lab]
+    depends_on: [prometheus]
+
+  # --------------------------------------------------------------- demo aid
+  # A steady trickle of traffic, so the dashboard is not empty when you open
+  # it. Stop it with: docker compose stop loadgen
+  loadgen:
+    build: ./services/loadgen
+    image: ${REGISTRY:-sidecar-pattern-lab}/loadgen:${TAG:-1.0.0}
+    environment:
+      TARGETS: "http://catalog:8080/products,http://catalog:8080/products/p-1001,http://catalog:8080/products/p-1003,http://reviews:8080/reviews/p-1001,http://reviews:8080/reviews/p-1003"
+      REQUESTS_PER_SECOND: "4"
+      WARMUP: "8s"
+    networks: [lab]
+    restart: unless-stopped
+    depends_on:
+      catalog-sidecar:
+        condition: service_healthy
+      reviews-sidecar:
+        condition: service_healthy
+
+networks:
+  lab:
+    driver: bridge

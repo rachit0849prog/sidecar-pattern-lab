@@ -1,0 +1,27 @@
+# Prometheus scrapes the sidecars, never the applications.
+#
+# The applications expose no metrics at all - that is the whole point of the
+# lab. Because each sidecar shares its application's network namespace, the
+# address catalog:8080 resolves to the catalog container but is answered by
+# the sidecar running beside it.
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+  external_labels:
+    lab: sidecar-pattern-lab
+
+scrape_configs:
+  - job_name: sidecars
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["catalog:8080"]
+        labels:
+          app: catalog
+      - targets: ["reviews:8080"]
+        labels:
+          app: reviews
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

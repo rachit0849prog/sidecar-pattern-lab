@@ -1,0 +1,14 @@
+# Build output
+/bin/
+*.exe
+*.test
+
+# Local overrides
+compose.override.yaml
+.env.local
+
+# Editors
+.idea/
+.vscode/
+*.swp
+.DS_Store
